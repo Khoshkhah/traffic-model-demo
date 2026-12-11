@@ -1,0 +1,41 @@
+# Publish the page. The map key is not in the repository.
+# The page files contain the text MAPS_KEY_PLACEHOLDER.
+# This job replaces it with the secret MAPS_KEY. The key works only on this site.
+name: Deploy page
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fill in the map key
+        env:
+          MAPS_KEY: ${{ secrets.MAPS_KEY }}
+        run: |
+          test -n "$MAPS_KEY"
+          mkdir _site
+          cp index.html model.html model.oneshot.*.json.gz _site/
+          sed -i "s|MAPS_KEY_PLACEHOLDER|$MAPS_KEY|g" _site/index.html _site/model.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
