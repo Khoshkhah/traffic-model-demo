@@ -7781,14 +7781,17 @@ const _spCrop = q => {
   if(!c || Object.values(c).some(isNaN) || (c.fullWidth === c.croppedWidth && c.fullHeight === c.croppedHeight)) return null;
   return c;
 };
+// the id of the photo that a STAC item links to as `prev` or `next` in its sequence (the last part of the link), or null
+const _spLink = (f, rel) => { const l = (f.links || []).find(l => l.rel === rel && l.href); return l ? l.href.split("?")[0].split("/").pop() : null; };
 const _spPanPhoto = f => {
   const sd = f.assets && (f.assets.sd || f.assets.hd); if(!sd || !f.geometry) return null;
   const q = f.properties || {}, io = q["pers:interior_orientation"] || {};
   return {id: f.id, lng: f.geometry.coordinates[0], lat: f.geometry.coordinates[1], az: q["view:azimuth"] || 0,
-          by: q["geovisio:producer"], seq: f.collection, url: sd.href, fov: io.field_of_view || 70, fovKnown: io.field_of_view != null, crop: _spCrop(q)};
+          by: q["geovisio:producer"], seq: f.collection, url: sd.href, fov: io.field_of_view || 70, fovKnown: io.field_of_view != null, crop: _spCrop(q),
+          prev: _spLink(f, "prev"), next: _spLink(f, "next")};
 };
 // a photo's record in the shape _spFind answers: the marker goes where the photo was taken
-const _spPhotoOf = ph => ({id: ph.id, lng: ph.lng, lat: ph.lat, sx: ph.lng, sy: ph.lat, by: ph.by, azimuth: ph.az, fov: ph.fov, fovKnown: ph.fovKnown, crop: ph.crop, seq: ph.seq,
+const _spPhotoOf = ph => ({id: ph.id, lng: ph.lng, lat: ph.lat, sx: ph.lng, sy: ph.lat, by: ph.by, azimuth: ph.az, fov: ph.fov, fovKnown: ph.fovKnown, crop: ph.crop, seq: ph.seq, prev: ph.prev, next: ph.next,
                            url: _spPan.blobs.get(ph.url) || ph.url});
 const _spBoxHas = (b, lat, lng) => lng >= b[0] && lng <= b[2] && lat >= b[1] && lat <= b[3];
 const _spCovered = (lat, lng) => {            // the whole search circle of a spot is inside a box that was loaded in full
@@ -7817,7 +7820,7 @@ function _spPanPick(list, lat, lng, heading){
   if(aside) best = side;
   if(!best) return null;
   // sx, sy: the spot on the road, where the map marker stays (a photo's own position is a GPS fix, often beside the road)
-  return {id: best.id, lng: best.lng, lat: best.lat, sx: lng, sy: lat, by: best.by, azimuth: best.az, fov: best.fov, fovKnown: best.fovKnown, crop: best.crop, seq: best.seq, aside,
+  return {id: best.id, lng: best.lng, lat: best.lat, sx: lng, sy: lat, by: best.by, azimuth: best.az, fov: best.fov, fovKnown: best.fovKnown, crop: best.crop, seq: best.seq, prev: best.prev, next: best.next, aside,
           url: _spPan.blobs.get(best.url) || best.url};
 }
 // The photos to go to from a photo, chosen as Mapillary's viewer does (mapillary-js 4.1.2, EdgeCalculator.computeStepEdges): for each of four steps (forward, left, back, right: the way of the
@@ -7825,16 +7828,19 @@ function _spPanPick(list, lat, lng, heading){
 // looks about the way this photo looks (within 30 degrees). The best has the lowest score: a distance near 4 m (weight 4), a small error of the direction of the move (3), a small
 // difference of the way it looks (4), and the same sequence (a penalty of 2 for another one). Each as _spFind answers, plus bearing (degrees, from the photo to it) and d (metres).
 // Only the photos that were loaded (the lookups and the load ahead, _spPrefetch).
+// Then the two photos that the sequence links to (`prev` and `next`, as Panoramax gives them) are added, WITH NO LIMIT of distance or direction: the link is exact. A car that takes one photo
+// every 2 seconds is 28 to 34 m from the next photo, which the 20 m of the steps never reach. A photo that a step chose too is one arrow.
 const _SP_STEPS = [0, -90, 180, 90];            // forward, left, back, right (a compass bearing: left is -90)
 function _spAround(r){
   const k = Math.cos(r.lat * Math.PI / 180), az = r.azimuth || 0, flat = a => a.fov == null || a.fov < 300;
   const diff = (a, b) => { const d = Math.abs(_spDeg(a - b)); return d > 180 ? 360 - d : d; }, out = [];
+  const bearingTo = q => (Math.atan2((q.lng - r.lng) * k, q.lat - r.lat) * 180 / Math.PI + 360) % 360;
   for(const step of _SP_STEPS){
     let best = null, lowest = Infinity;
     for(const q of _spPan.photos.values()){
       if(q.id === r.id) continue;
       const d = _spDist(r.lat, r.lng, q.lat, q.lng); if(d > 20 || d < .3) continue;
-      const bearing = (Math.atan2((q.lng - r.lng) * k, q.lat - r.lat) * 180 / Math.PI + 360) % 360;
+      const bearing = bearingTo(q);
       const motion = diff(bearing - az, step), rot = flat(q) && flat(r) ? diff(q.az, az) : 0;
       if(motion > 45 || rot > 30) continue;
       const score = 4 * Math.abs(d - 4) / 20 + 3 * motion / 45 + 4 * rot / 30 + 2 * (q.seq === r.seq ? 0 : 1);
@@ -7842,12 +7848,28 @@ function _spAround(r){
     }
     if(best && !out.some(o => o.id === best.q.id)) out.push({..._spPhotoOf(best.q), bearing: best.bearing, d: best.d});      // on the border of two steps, one photo is one arrow
   }
+  for(const id of [r.prev, r.next]){            // the sequence: the photo before and the photo after, when they are loaded (_spLoadAround)
+    const q = id && id !== r.id && _spPan.photos.get(id);
+    if(q && !out.some(o => o.id === q.id)) out.push({..._spPhotoOf(q), bearing: bearingTo(q), d: _spDist(r.lat, r.lng, q.lat, q.lng)});
+  }
   return out;
 }
 // Load the photos around a photo (the radius of _spAround, one request), so that there are arrows to them: a photo that was opened from a dot of the coverage, with no
 // road selected, has none loaded. Done at most once for a place; resolves when they are in the list.
 const _spAroundDone = new Set();
 async function _spLoadAround(r){
+  await _spLoadBox(r);
+  // the photos that the sequence links to can be farther than the box (a car: 28 to 34 m): one request for each that is not loaded
+  await Promise.all([r.prev, r.next].map(async id => {
+    if(!id || !r.seq || _spPan.photos.has(id)) return;
+    try{
+      const x = await fetch(_SP_PANORAMAX + "/api/collections/" + r.seq + "/items/" + id);
+      if(!x.ok) throw new Error("Panoramax answered " + x.status);
+      const q = _spPanPhoto(await x.json()); if(q) _spPan.photos.set(q.id, q);
+    }catch(e){ console.warn("rs street view: the photo that the sequence links to was not loaded:", e); }
+  }));
+}
+async function _spLoadBox(r){
   if(_spCovered(r.lat, r.lng)) return;           // the load ahead along the road has them
   const key = r.lat.toFixed(5) + "," + r.lng.toFixed(5); if(_spAroundDone.has(key)) return;
   _spAroundDone.add(key);
@@ -12825,7 +12847,7 @@ document.getElementById("sb-show").onclick = () => panel(true);
 <script>
 rs.ready(function () {
   var NOTURN = {"e70505273799052493": "dead end", "e125636143170454180": "dead end", "e151518270921849622": "leaves", "e419781911917484732": "unmapped", "e447778960317459444": "leaves", "e486294012793464654": "leaves", "e587955079183288448": "dead end", "e603478494830785421": "dead end", "e619681161724661961": "dead end", "e688692189069508768": "leaves", "e728728812893052559": "dead end", "e843541001784706412": "dead end", "e913182774923098659": "leaves", "e978327054113840905": "dead end", "e1280364348343316361": "dead end", "e1355812282224544259": "leaves", "e1885082874509893433": "unmapped", "e1944758851539475268": "leaves", "e2093390914937554948": "unmapped", "e2138307110020410248": "dead end", "e2146570342778581142": "dead end", "e2166077991748831021": "dead end", "e2230418701550984822": "dead end", "e2241464376340596195": "unmapped", "e2272560753404665873": "leaves", "e2333716386233845121": "dead end", "e2400945390032844922": "leaves", "e2630895480590587631": "dead end", "e2726824730663507616": "dead end", "e2912710877120123325": "unmapped", "e2934205424150294044": "dead end", "e2971914641209038487": "leaves", "e3001608699452388031": "dead end", "e3015409164610898476": "leaves", "e3214325242667940561": "dead end", "e3220098713401550216": "dead end", "e3249807881269410805": "dead end", "e3418228165683844495": "unmapped", "e3711847125965957446": "dead end", "e3804378390529237071": "dead end", "e3817062791192078042": "dead end", "e3830002818219911854": "dead end", "e3965833503538819900": "dead end", "e4189711152789778960": "dead end", "e4230369435949584431": "dead end", "e4235637501676388042": "leaves", "e4403789328476677677": "unmapped", "e4450669924181311895": "dead end", "e4521954096197812942": "leaves", "e4534525154178145969": "dead end", "e4555219095152731709": "unmapped", "e4588336043552204279": "unmapped", "e4669986164950223612": "dead end", "e4825887563865446178": "dead end", "e5000683451703691449": "leaves", "e5002116859961816496": "dead end", "e5077206062582509507": "leaves", "e5269804402711286346": "dead end", "e5346212019898724073": "dead end", "e5429055576648485726": "dead end", "e5699419190641328765": "leaves", "e5734403526336607644": "dead end", "e5752893057159184072": "dead end", "e6041601104356328728": "leaves", "e6155823522295542480": "leaves", "e6171989577852904736": "leaves", "e6241307501753945939": "dead end", "e6310956451507993642": "dead end", "e6367141066054619700": "dead end", "e6640630130368205484": "dead end", "e6790371226605420931": "dead end", "e6798303568894458508": "leaves", "e6893253975805163757": "dead end", "e6909744395274424646": "unmapped", "e6978188127601814405": "leaves", "e7076254748548207673": "leaves", "e7160127574139857980": "dead end", "e7210614701393316045": "leaves", "e7316337860104110458": "dead end", "e7727832214237138487": "dead end", "e7785291196783224480": "dead end", "e8273759768514809361": "dead end", "e8297733628669372057": "leaves", "e8306094873699842082": "leaves", "e8588156353802226567": "leaves", "e8875585289600202647": "dead end", "e8878890559122900897": "leaves", "e9134108382622995528": "dead end", "e375538254820954132": "unmapped", "e1880693390833250894": "leaves", "e7073932733158284920": "leaves", "e8342482170335184637": "dead end"}, AREA = "norrmalm";          // why a street has no turns: "dead end" or "leaves"
-  var SNAPS = [{"k": "oneshot", "t": "One-shot model", "note": "The one-shot model, made at once from all counts to 2026-11-18 (3,690 days with counts). Only a level and a shape.", "asof": "2026-11-18", "nights": 3690, "week": "model.oneshot.week.v8.json.gz?v=7bf8b3271a30", "corr": "model.oneshot.corr.v8.json.gz?v=dd7a9438e255", "turns": "model.oneshot.turns.v8.json.gz?v=af717b43bfce"}], TURBO = ["#30123b", "#351e58", "#392a73", "#3d358b", "#4040a2", "#424bb5", "#4456c7", "#4661d6", "#466be3", "#4776ee", "#4680f6", "#458afc", "#4294ff", "#3d9efe", "#37a8fa", "#2fb2f4", "#27bee9", "#20c7df", "#1bd0d5", "#18d7ca", "#18dec0", "#1ae4b6", "#20eaac", "#2aefa1", "#35f394", "#43f787", "#52fa7a", "#61fc6c", "#71fe5f", "#80ff53", "#8fff49", "#9cfe40", "#a9fb39", "#b4f836", "#bef434", "#c8ef34", "#d2e935", "#dbe236", "#e3db38", "#ebd339", "#f1cb3a", "#f6c33a", "#faba39", "#fcb136", "#fea732", "#fe9b2d", "#fe9029", "#fc8423", "#f9751d", "#f56918", "#f15d13", "#ec530f", "#e7490c", "#e14109", "#da3907", "#d23105", "#ca2a04", "#c12302", "#b71d02", "#ac1701", "#a11201", "#950d01", "#880802", "#7a0403"], VIR = ["#440154", "#46075a", "#470d60", "#471365", "#48186a", "#481d6f", "#482374", "#482878", "#472d7b", "#46327e", "#453781", "#443b84", "#424086", "#404588", "#3e4989", "#3d4e8a", "#3a538b", "#38588c", "#365c8d", "#34608d", "#32648e", "#31688e", "#2f6c8e", "#2d708e", "#2c738e", "#2a778e", "#297b8e", "#277f8e", "#26828e", "#24868e", "#238a8d", "#218e8d", "#20928c", "#1f968b", "#1f9a8a", "#1f9e89", "#1fa187", "#21a585", "#23a983", "#26ad81", "#2ab07f", "#2fb47c", "#35b779", "#3bbb75", "#42be71", "#4ac16d", "#52c569", "#5ac864", "#65cb5e", "#6ece58", "#77d153", "#81d34d", "#8bd646", "#95d840", "#a0da39", "#aadc32", "#b5de2b", "#c0df25", "#cae11f", "#d5e21a", "#dfe318", "#eae51a", "#f4e61e", "#fde725"], MAG = ["#ecfccb", "#e9fbc5", "#e6fbbe", "#e3fab8", "#e0f9b1", "#def9ab", "#dbf8a4", "#d8f89e", "#d5f797", "#d2f691", "#cff68a", "#ccf584", "#c9f47d", "#c6f477", "#c4f371", "#c1f36a", "#bcf062", "#b7eb5d", "#b1e757", "#ace252", "#a6dd4c", "#a0d847", "#9bd342", "#95ce3c", "#90c937", "#8ac431", "#84bf2c", "#7fba26", "#79b521", "#74b01b", "#6eab16", "#68a610", "#64a00d", "#619c0e", "#5f980e", "#5c940e", "#5a900e", "#588c0f", "#55880f", "#53840f", "#508010", "#4e7c10", "#4c7810", "#497411", "#477011", "#456b11", "#426712", "#406312", "#3c6114", "#3a6015", "#375f17", "#345e19", "#325d1a", "#2f5c1c", "#2c5b1e", "#2a5b1f", "#275a21", "#245923", "#215825", "#1f5726", "#1c5628", "#19552a", "#17542b", "#14532d"], BANDS = [[0.5, "#7f1d1d", "#1e3a8a"], [0.2, "#c62828", "#1d4ed8"], [0.05, "#ef5350", "#3b82f6"], [0.01, "#f8a5a5", "#93c5fd"]],
+  var SNAPS = [{"k": "oneshot", "t": "One-shot model", "note": "The one-shot model, made at once from all counts to 2026-11-18 (3,690 days with counts). Only a level and a shape.", "asof": "2026-11-18", "nights": 3690, "week": "model.oneshot.week.v8.json.gz?v=7bf8b3271a30", "corr": "model.oneshot.corr.v8.json.gz?v=02b4f563e154", "turns": "model.oneshot.turns.v8.json.gz?v=d2c1f99ce6ff"}], TURBO = ["#30123b", "#351e58", "#392a73", "#3d358b", "#4040a2", "#424bb5", "#4456c7", "#4661d6", "#466be3", "#4776ee", "#4680f6", "#458afc", "#4294ff", "#3d9efe", "#37a8fa", "#2fb2f4", "#27bee9", "#20c7df", "#1bd0d5", "#18d7ca", "#18dec0", "#1ae4b6", "#20eaac", "#2aefa1", "#35f394", "#43f787", "#52fa7a", "#61fc6c", "#71fe5f", "#80ff53", "#8fff49", "#9cfe40", "#a9fb39", "#b4f836", "#bef434", "#c8ef34", "#d2e935", "#dbe236", "#e3db38", "#ebd339", "#f1cb3a", "#f6c33a", "#faba39", "#fcb136", "#fea732", "#fe9b2d", "#fe9029", "#fc8423", "#f9751d", "#f56918", "#f15d13", "#ec530f", "#e7490c", "#e14109", "#da3907", "#d23105", "#ca2a04", "#c12302", "#b71d02", "#ac1701", "#a11201", "#950d01", "#880802", "#7a0403"], VIR = ["#440154", "#46075a", "#470d60", "#471365", "#48186a", "#481d6f", "#482374", "#482878", "#472d7b", "#46327e", "#453781", "#443b84", "#424086", "#404588", "#3e4989", "#3d4e8a", "#3a538b", "#38588c", "#365c8d", "#34608d", "#32648e", "#31688e", "#2f6c8e", "#2d708e", "#2c738e", "#2a778e", "#297b8e", "#277f8e", "#26828e", "#24868e", "#238a8d", "#218e8d", "#20928c", "#1f968b", "#1f9a8a", "#1f9e89", "#1fa187", "#21a585", "#23a983", "#26ad81", "#2ab07f", "#2fb47c", "#35b779", "#3bbb75", "#42be71", "#4ac16d", "#52c569", "#5ac864", "#65cb5e", "#6ece58", "#77d153", "#81d34d", "#8bd646", "#95d840", "#a0da39", "#aadc32", "#b5de2b", "#c0df25", "#cae11f", "#d5e21a", "#dfe318", "#eae51a", "#f4e61e", "#fde725"], MAG = ["#ecfccb", "#e9fbc5", "#e6fbbe", "#e3fab8", "#e0f9b1", "#def9ab", "#dbf8a4", "#d8f89e", "#d5f797", "#d2f691", "#cff68a", "#ccf584", "#c9f47d", "#c6f477", "#c4f371", "#c1f36a", "#bcf062", "#b7eb5d", "#b1e757", "#ace252", "#a6dd4c", "#a0d847", "#9bd342", "#95ce3c", "#90c937", "#8ac431", "#84bf2c", "#7fba26", "#79b521", "#74b01b", "#6eab16", "#68a610", "#64a00d", "#619c0e", "#5f980e", "#5c940e", "#5a900e", "#588c0f", "#55880f", "#53840f", "#508010", "#4e7c10", "#4c7810", "#497411", "#477011", "#456b11", "#426712", "#406312", "#3c6114", "#3a6015", "#375f17", "#345e19", "#325d1a", "#2f5c1c", "#2c5b1e", "#2a5b1f", "#275a21", "#245923", "#215825", "#1f5726", "#1c5628", "#19552a", "#17542b", "#14532d"], BANDS = [[0.5, "#7f1d1d", "#1e3a8a"], [0.2, "#c62828", "#1d4ed8"], [0.05, "#ef5350", "#3b82f6"], [0.01, "#f8a5a5", "#93c5fd"]],
       EVC = {"counted": "#16a34a", "stale": "#f59e0b", "never": "#9ca3af"}, DG = ["Mon\u2013Thu", "Fri", "Sat", "Sun"], VMAX = 3.4771212547196626, Z = 1.2815515594;
   var OPEN_ONESHOT = true;
   var CUR = 0, M = null, CACHE = {}, sel = null, mode = 'corr', colorBy = 'level', tDg = 0, tHour = 8;
